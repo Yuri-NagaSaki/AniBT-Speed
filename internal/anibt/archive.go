@@ -92,7 +92,6 @@ func (c *Controller) archive(ctx context.Context) (bool, error) {
 	if e = c.s.Transition(ctx, *t, "verifying", t.Resource, w, 0); e != nil {
 		return true, e
 	}
-	// This is the only removal command in the Worker. Its adapter hardcodes
-	// deleteFiles=false; disk pressure cannot opt into destructive deletion.
+	// Archival always retains local content, including under disk pressure.
 	return true, c.q.Execute(ctx, Command{Kind: "archive", Hashes: []string{t.Key}})
 }

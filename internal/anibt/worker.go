@@ -18,7 +18,7 @@ import (
 
 var Revision = "development"
 
-const Version = "2.1.0"
+const Version = "2.2.0"
 
 // Settlement writes only a retry result, never the cancelled operation's result.
 // It is synchronous and bounded; shutdown waits for it before releasing flock.
@@ -190,6 +190,11 @@ func preflight(ctx context.Context, c Config, dependencies bool) (Snapshot, erro
 		}
 	}
 	q := NewQBT(c, true)
+	if c.ReplicaVolumeID != "" {
+		if e := q.verifyReplicaRemoval(ctx); e != nil {
+			return Snapshot{}, e
+		}
+	}
 	snap, e := q.Snapshot(ctx)
 	if e != nil {
 		return Snapshot{}, e

@@ -10,22 +10,25 @@ import (
 var hashPattern = regexp.MustCompile(`^(?:[a-f0-9]{40}|[a-f0-9]{64})$`)
 
 type Torrent struct {
-	Hash         string  `json:"hash"`
-	Name         string  `json:"name"`
-	State        string  `json:"state"`
-	Category     string  `json:"category"`
-	SavePath     string  `json:"save_path"`
-	ContentPath  string  `json:"content_path"`
-	Tags         string  `json:"tags"`
-	Progress     float64 `json:"progress"`
-	Added        int64   `json:"added_on"`
-	CompletedAt  int64   `json:"completion_on"`
-	LastActivity int64   `json:"last_activity"`
-	Leechers     int     `json:"num_leechs"`
-	UpSpeed      int64   `json:"upspeed"`
-	DownSpeed    int64   `json:"dlspeed"`
-	Ratio        float64 `json:"ratio"`
-	Size         int64   `json:"size"`
+	Hash           string  `json:"hash"`
+	Name           string  `json:"name"`
+	State          string  `json:"state"`
+	Category       string  `json:"category"`
+	SavePath       string  `json:"save_path"`
+	ContentPath    string  `json:"content_path"`
+	Tags           string  `json:"tags"`
+	Progress       float64 `json:"progress"`
+	Added          int64   `json:"added_on"`
+	CompletedAt    int64   `json:"completion_on"`
+	LastActivity   int64   `json:"last_activity"`
+	SwarmSeeds     int     `json:"num_complete"`
+	ConnectedSeeds int     `json:"num_seeds"`
+	ForceStart     bool    `json:"force_start"`
+	Leechers       int     `json:"num_leechs"`
+	UpSpeed        int64   `json:"upspeed"`
+	DownSpeed      int64   `json:"dlspeed"`
+	Ratio          float64 `json:"ratio"`
+	Size           int64   `json:"size"`
 }
 
 func within(root, p string) bool {

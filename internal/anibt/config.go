@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,6 +53,7 @@ type Config struct {
 	ArchiveInterval  time.Duration `env:"ARCHIVE_INTERVAL" default:"5m"`
 	ArchiveBatch     int           `env:"ARCHIVE_BATCH" default:"5"`
 	ArchiveAfterDays int           `env:"ARCHIVE_AFTER_DAYS" default:"90"`
+	ReplicaVolumeID  string        `env:"REPLICA_VOLUME_ID"`
 	MinFreeGiB       float64       `env:"MIN_FREE_GIB" default:"100"`
 	MaxDiskPercent   float64       `env:"MAX_DISK_PERCENT" default:"85"`
 	Rate             bool          `env:"RATE_ENABLED" default:"false"`
@@ -167,6 +169,15 @@ func (c Config) Validate() error {
 		u, e := url.Parse(s)
 		if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("invalid base URL")
+		}
+	}
+	if c.ReplicaVolumeID != "" {
+		u, _ := url.Parse(c.QBTURL)
+		if !net.ParseIP(u.Hostname()).IsLoopback() || c.Media || c.Archive || c.Commands < 4 || c.MaxDiskPercent <= 5 {
+			return fmt.Errorf("replica reclamation requires local qB, media and archive disabled, four commands and a high watermark above 5%%")
+		}
+		if _, err := replicaUsedPercent(c); err != nil {
+			return err
 		}
 	}
 	for _, p := range []string{c.QBTRoot, c.MediaRoot, c.StateDir} {

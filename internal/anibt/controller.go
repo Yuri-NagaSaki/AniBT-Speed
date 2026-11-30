@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,12 +19,16 @@ type Controller struct {
 	previous                  map[string]Torrent
 	lastArchive, lastRotation time.Time
 	cursor                    int
+	replicaPaused             bool
+	measureReplica            func(Config) (float64, error)
+	replicaPending            string
+	replicaAfter              string
 	mu                        sync.Mutex
 	summary                   map[string]any
 }
 
 func NewController(c Config, s *Store, q *QBT) *Controller {
-	return &Controller{c: c, s: s, q: q, summary: map[string]any{}}
+	return &Controller{c: c, s: s, q: q, summary: map[string]any{}, measureReplica: replicaUsedPercent}
 }
 func (c *Controller) Summary() map[string]any {
 	c.mu.Lock()
@@ -41,7 +46,7 @@ func (c *Controller) publish(snap Snapshot) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.summary = map[string]any{"observed_at": snap.At, "torrents": len(snap.Torrents), "states": states, "upload_bytes_per_second": snap.Server["up_info_speed"], "download_bytes_per_second": snap.Server["dl_info_speed"], "http_requests": c.q.Requests, "http_failures": c.q.Failures, "response_bytes": c.q.Bytes, "full_updates": c.q.Full, "delta_updates": c.q.Delta, "storage_pressure": pressure(c.c, snap), "intake_paused": pressure(c.c, snap)}
+	c.summary = map[string]any{"observed_at": snap.At, "torrents": len(snap.Torrents), "states": states, "upload_bytes_per_second": snap.Server["up_info_speed"], "download_bytes_per_second": snap.Server["dl_info_speed"], "http_requests": c.q.Requests, "http_failures": c.q.Failures, "response_bytes": c.q.Bytes, "full_updates": c.q.Full, "delta_updates": c.q.Delta, "storage_pressure": pressure(c.c, snap), "intake_paused": c.replicaPaused || pressure(c.c, snap), "replica_reclaiming": c.replicaPaused, "replica_pending_hash": c.replicaPending}
 }
 func pressure(c Config, s Snapshot) bool {
 	var st syscall.Statfs_t
@@ -87,7 +92,14 @@ func (c *Controller) Cycle(ctx context.Context) error {
 			return e
 		}
 	}
-	storagePressure := pressure(c.c, snap)
+	start := c.q.Requests
+	if c.c.ReplicaVolumeID != "" {
+		c.replicaPaused, e = c.reclaimReplica(ctx, snap)
+		if e != nil {
+			return e
+		}
+	}
+	storagePressure := c.replicaPaused || pressure(c.c, snap)
 	if time.Since(c.lastArchive) >= c.c.ArchiveInterval {
 		for _, t := range PlanArchive(snap.Torrents, c.c, snap.At) {
 			if e = c.s.Enqueue(ctx, "archive", t.Hash, "ready", "torrent:"+t.Hash, ArchiveWork{Hash: t.Hash}); e != nil {
@@ -96,7 +108,6 @@ func (c *Controller) Cycle(ctx context.Context) error {
 		}
 		c.lastArchive = time.Now()
 	}
-	start := c.q.Requests
 	rotate := time.Since(c.lastRotation) >= c.c.RotationInterval
 	if c.c.Rate {
 		commands, e := c.rate(ctx, snap)
@@ -116,6 +127,7 @@ func (c *Controller) Cycle(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	delete(queueTorrents, c.replicaPending)
 	for _, cmd := range PlanQueue(queueTorrents, c.c, ex, snap.At, rotate) {
 		if c.q.Requests-start >= int64(c.c.Commands) {
 			break
@@ -133,6 +145,22 @@ func (c *Controller) Cycle(ctx context.Context) error {
 	phases = append(phases[c.cursor:], phases[:c.cursor]...)
 	c.cursor = (c.cursor + 1) % 3
 	added, archived := 0, 0
+	addLimit := c.c.AddBatch
+	if c.c.ReplicaVolumeID != "" {
+		// Submitted tasks can still be absent from qB after an ambiguous add.
+		outstanding := map[string]bool{}
+		for h, t := range snap.Torrents {
+			if t.Progress < 1 {
+				outstanding[h] = true
+			}
+		}
+		for _, task := range downloads {
+			if task.Phase == "submitted" {
+				outstanding[strings.TrimPrefix(task.Resource, "torrent:")] = true
+			}
+		}
+		addLimit = min(addLimit, 6-len(outstanding))
+	}
 	for c.q.Requests-start < int64(c.c.Commands) {
 		worked := false
 		for _, phase := range phases {
@@ -143,7 +171,7 @@ func (c *Controller) Cycle(ctx context.Context) error {
 			var did bool
 			switch phase {
 			case "download":
-				if !storagePressure && added < c.c.AddBatch {
+				if !storagePressure && added < addLimit {
 					did, e = c.admit(ctx, snap, left)
 					if did {
 						added++

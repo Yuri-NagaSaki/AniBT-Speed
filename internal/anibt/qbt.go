@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -210,4 +211,49 @@ func (q *QBT) Files(ctx context.Context, hash string) ([]File, error) {
 		}
 	}
 	return files, nil
+}
+
+func (q *QBT) verifyReplicaRemoval(ctx context.Context) error {
+	b, err := q.call(ctx, "GET", "app/preferences", nil, "")
+	if err != nil {
+		return err
+	}
+	var p struct {
+		Removal  string `json:"torrent_content_remove_option"`
+		SavePath string `json:"save_path"`
+	}
+	if json.Unmarshal(b, &p) != nil || p.Removal != "Delete" || path.Clean(p.SavePath) != q.c.QBTRoot {
+		return fmt.Errorf("replica reclamation requires qB permanent deletion and the dedicated default save path")
+	}
+	return nil
+}
+
+func (q *QBT) replicaInventory(ctx context.Context, target string) (map[string]Torrent, error) {
+	b, err := q.call(ctx, "GET", "torrents/info", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	var items []map[string]json.RawMessage
+	if err = json.Unmarshal(b, &items); err != nil {
+		return nil, err
+	}
+	out := make(map[string]Torrent, len(items))
+	for _, fields := range items {
+		var t Torrent
+		if json.Unmarshal(encode(fields), &t) != nil || !hashPattern.MatchString(t.Hash) {
+			return nil, fmt.Errorf("invalid qB replica inventory")
+		}
+		if _, dup := out[t.Hash]; dup {
+			return nil, fmt.Errorf("duplicate qB inventory identity")
+		}
+		if t.Hash == target {
+			for _, k := range []string{"save_path", "content_path", "category", "tags", "state", "force_start", "progress", "added_on", "completion_on", "last_activity", "upspeed", "dlspeed", "num_leechs", "num_complete", "num_seeds", "size"} {
+				if raw := fields[k]; len(raw) == 0 || string(raw) == "null" {
+					return nil, fmt.Errorf("qB omitted replica eligibility field %s", k)
+				}
+			}
+		}
+		out[t.Hash] = t
+	}
+	return out, nil
 }
