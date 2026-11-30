@@ -173,8 +173,8 @@ func (c Config) Validate() error {
 	}
 	if c.ReplicaVolumeID != "" {
 		u, _ := url.Parse(c.QBTURL)
-		if !net.ParseIP(u.Hostname()).IsLoopback() || c.Media || c.Archive || c.Commands < 4 || c.MaxDiskPercent <= 5 {
-			return fmt.Errorf("replica reclamation requires local qB, media and archive disabled, four commands and a high watermark above 5%%")
+		if !net.ParseIP(u.Hostname()).IsLoopback() || c.Media || c.Archive || c.Commands < 5 || c.MaxTorrentGiB <= 0 || c.MaxDiskPercent <= 5 {
+			return fmt.Errorf("replica reclamation requires local qB, media and archive disabled, five commands, a positive torrent size bound and a high watermark above 5%%")
 		}
 		if _, err := replicaUsedPercent(c); err != nil {
 			return err

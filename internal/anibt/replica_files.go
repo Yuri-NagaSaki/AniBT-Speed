@@ -2,6 +2,7 @@ package anibt
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -140,4 +141,53 @@ func replicaFilesGone(ctx context.Context, c Config, w replicaWindow) (bool, err
 		return ctx.Err()
 	})
 	return empty, err
+}
+
+// Reserve unfinished bytes, not torrent slots. The configured low-free floor
+// remains available to the host. The volume's high/low policy governs intake
+// as actual use grows. Sparse or preallocated data is budgeted conservatively.
+func replicaAdmissionBudget(c Config, snap Snapshot, downloads []Task) (float64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(c.MediaRoot, &st); err != nil {
+		return 0, err
+	}
+	free := float64(st.Bavail) * float64(st.Bsize)
+	if remote, ok := snap.Server["free_space_on_disk"]; ok {
+		free = min(free, remote)
+	}
+	budget := free - c.MinFreeGiB*(1<<30)
+	upper := c.MaxTorrentGiB * (1 << 30)
+	for _, t := range snap.Torrents {
+		if t.Progress >= 1 {
+			continue
+		}
+		remaining := upper
+		if t.Size > 0 {
+			remaining = float64(t.Size)
+		}
+		if t.AmountLeft > 0 {
+			remaining = float64(t.AmountLeft)
+		}
+		budget -= remaining
+	}
+	seen := map[string]bool{}
+	for _, task := range downloads {
+		if task.Phase != "submitted" {
+			continue
+		}
+		var d Download
+		if err := json.Unmarshal(task.Data, &d); err != nil {
+			return 0, err
+		}
+		if _, present := snap.Torrents[d.Hash]; present || seen[d.Hash] {
+			continue
+		}
+		seen[d.Hash] = true
+		size := upper
+		if d.SizeBytes > 0 {
+			size = float64(d.SizeBytes)
+		}
+		budget -= size
+	}
+	return budget, nil
 }

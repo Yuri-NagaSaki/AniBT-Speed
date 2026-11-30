@@ -58,9 +58,9 @@ func saveReplicaWindow(ctx context.Context, exec interface {
 func coldReplica(t Torrent, c Config, now int64) bool {
 	return t.Managed(c) && hashPattern.MatchString(t.Hash) && path.Base(t.SavePath) == t.Hash &&
 		within(t.SavePath, t.ContentPath) &&
-		!splitSet(strings.ToLower(t.Tags))["keep"] && !t.ForceStart && (t.State == "stalledUP" || t.Stopped()) &&
+		!splitSet(strings.ToLower(t.Tags))["keep"] && !t.ForceStart && t.State == "stalledUP" &&
 		t.Progress == 1 && t.Size > 0 && t.Added > 0 && t.CompletedAt >= t.Added && t.CompletedAt <= now-7*86400 &&
-		t.LastActivity > 0 && t.LastActivity <= now-2*86400 && t.Leechers == 0 && t.UpSpeed == 0 && t.DownSpeed == 0 &&
+		t.LastActivity > 0 && t.LastActivity <= now-2*86400 && t.SwarmLeechers == 0 && t.Leechers == 0 && t.UpSpeed == 0 && t.DownSpeed == 0 &&
 		(t.SwarmSeeds >= 2 || t.ConnectedSeeds > 0)
 }
 
@@ -233,6 +233,10 @@ func (c *Controller) submitReplicaRemoval(ctx context.Context, snap Snapshot, ta
 	current, ok := fresh[target.Hash]
 	if !ok || current.Added != target.Added || current.SavePath != target.SavePath || current.ContentPath != target.ContentPath || current.Size != target.Size || !coldReplica(current, c.c, time.Now().Unix()) || !replicaPathsExclusive(current, fresh) {
 		return nil
+	}
+	ok, err = c.q.replicaSwarmIsIdle(ctx, current)
+	if err != nil || !ok {
+		return err
 	}
 	used, err := c.measureReplica(c.c)
 	if err != nil || !replicaPressure(used, c.c.MaxDiskPercent, true) {

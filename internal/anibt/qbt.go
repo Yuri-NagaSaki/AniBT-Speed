@@ -247,7 +247,7 @@ func (q *QBT) replicaInventory(ctx context.Context, target string) (map[string]T
 			return nil, fmt.Errorf("duplicate qB inventory identity")
 		}
 		if t.Hash == target {
-			for _, k := range []string{"save_path", "content_path", "category", "tags", "state", "force_start", "progress", "added_on", "completion_on", "last_activity", "upspeed", "dlspeed", "num_leechs", "num_complete", "num_seeds", "size"} {
+			for _, k := range []string{"save_path", "content_path", "category", "tags", "state", "force_start", "progress", "added_on", "completion_on", "last_activity", "upspeed", "dlspeed", "num_leechs", "num_incomplete", "num_complete", "num_seeds", "size"} {
 				if raw := fields[k]; len(raw) == 0 || string(raw) == "null" {
 					return nil, fmt.Errorf("qB omitted replica eligibility field %s", k)
 				}
@@ -256,4 +256,43 @@ func (q *QBT) replicaInventory(ctx context.Context, target string) (map[string]T
 		out[t.Hash] = t
 	}
 	return out, nil
+}
+
+func (q *QBT) replicaSwarmIsIdle(ctx context.Context, t Torrent) (bool, error) {
+	b, err := q.call(ctx, "GET", "torrents/trackers?hash="+t.Hash, nil, "")
+	if err != nil {
+		return false, err
+	}
+	var trackers []struct {
+		URL      string `json:"url"`
+		Status   *int   `json:"status"`
+		Updating *bool  `json:"updating"`
+		Next     *int64 `json:"next_announce"`
+		Seeds    *int   `json:"num_seeds"`
+		Leeches  *int   `json:"num_leeches"`
+	}
+	if err = json.Unmarshal(b, &trackers); err != nil {
+		return false, fmt.Errorf("invalid qB tracker status")
+	}
+	now := time.Now().Unix()
+	hasSource := t.ConnectedSeeds > 0
+	for _, tracker := range trackers {
+		u, e := url.Parse(tracker.URL)
+		if e != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "udp") {
+			continue
+		}
+		if tracker.Status == nil {
+			return false, nil
+		}
+		if *tracker.Status != 2 {
+			continue
+		}
+		if tracker.Updating == nil || *tracker.Updating || tracker.Next == nil || *tracker.Next <= now || *tracker.Next > now+86400 || tracker.Leeches == nil || *tracker.Leeches != 0 {
+			return false, nil
+		}
+		if tracker.Seeds != nil && *tracker.Seeds >= 2 {
+			hasSource = true
+		}
+	}
+	return hasSource, nil
 }

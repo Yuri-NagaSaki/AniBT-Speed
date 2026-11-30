@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -145,21 +144,13 @@ func (c *Controller) Cycle(ctx context.Context) error {
 	phases = append(phases[c.cursor:], phases[:c.cursor]...)
 	c.cursor = (c.cursor + 1) % 3
 	added, archived := 0, 0
-	addLimit := c.c.AddBatch
-	if c.c.ReplicaVolumeID != "" {
-		// Submitted tasks can still be absent from qB after an ambiguous add.
-		outstanding := map[string]bool{}
-		for h, t := range snap.Torrents {
-			if t.Progress < 1 {
-				outstanding[h] = true
-			}
+	var replicaBudget *float64
+	if c.c.ReplicaVolumeID != "" && !storagePressure {
+		remaining, err := replicaAdmissionBudget(c.c, snap, downloads)
+		if err != nil {
+			return err
 		}
-		for _, task := range downloads {
-			if task.Phase == "submitted" {
-				outstanding[strings.TrimPrefix(task.Resource, "torrent:")] = true
-			}
-		}
-		addLimit = min(addLimit, 6-len(outstanding))
+		replicaBudget = &remaining
 	}
 	for c.q.Requests-start < int64(c.c.Commands) {
 		worked := false
@@ -171,8 +162,8 @@ func (c *Controller) Cycle(ctx context.Context) error {
 			var did bool
 			switch phase {
 			case "download":
-				if !storagePressure && added < addLimit {
-					did, e = c.admit(ctx, snap, left)
+				if !storagePressure && added < c.c.AddBatch {
+					did, e = c.admit(ctx, snap, left, replicaBudget)
 					if did {
 						added++
 					}
@@ -200,7 +191,7 @@ func (c *Controller) Cycle(ctx context.Context) error {
 	}
 	return nil
 }
-func (c *Controller) admit(ctx context.Context, snap Snapshot, left int) (bool, error) {
+func (c *Controller) admit(ctx context.Context, snap Snapshot, left int, replicaBudget *float64) (bool, error) {
 	if !snap.Categories[c.c.Category] {
 		if left < 2 {
 			return false, nil
@@ -226,6 +217,16 @@ func (c *Controller) admit(ctx context.Context, snap Snapshot, left int) (bool, 
 	}
 	if _, exists := snap.Torrents[d.Hash]; exists {
 		return true, c.s.Transition(ctx, *t, "ready", t.Resource, d, time.Minute)
+	}
+	if replicaBudget != nil {
+		required := d.SizeBytes
+		if required <= 0 {
+			required = int64(c.c.MaxTorrentGiB * (1 << 30))
+		}
+		if float64(required) > *replicaBudget {
+			return true, c.s.Transition(ctx, *t, "ready", t.Resource, d, time.Minute)
+		}
+		*replicaBudget -= float64(required)
 	}
 	if e = c.s.Submitting(ctx, *t, d); e != nil {
 		return true, e

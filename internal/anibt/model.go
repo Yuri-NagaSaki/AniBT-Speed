@@ -22,6 +22,8 @@ type Torrent struct {
 	CompletedAt    int64   `json:"completion_on"`
 	LastActivity   int64   `json:"last_activity"`
 	SwarmSeeds     int     `json:"num_complete"`
+	SwarmLeechers  int     `json:"num_incomplete"`
+	AmountLeft     int64   `json:"amount_left"`
 	ConnectedSeeds int     `json:"num_seeds"`
 	ForceStart     bool    `json:"force_start"`
 	Leechers       int     `json:"num_leechs"`

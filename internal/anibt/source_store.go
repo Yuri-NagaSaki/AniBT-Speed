@@ -12,6 +12,7 @@ import (
 )
 
 type Download struct {
+	SizeBytes   int64   `json:"size_bytes,omitempty"`
 	Submissions int     `json:"submissions,omitempty"`
 	Key         string  `json:"key"`
 	Slug        string  `json:"slug"`

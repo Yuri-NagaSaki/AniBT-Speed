@@ -47,7 +47,7 @@ func TestReplicaProtectsDemandYoungUnknownAndUnsharedSources(t *testing.T) {
 		"unknown history": func(t *Torrent) { t.LastActivity = 0 }, "only seed": func(t *Torrent) { t.SwarmSeeds = 1 },
 		"forced": func(t *Torrent) { t.ForceStart = true }, "checking": func(t *Torrent) { t.State = "checkingUP" }, "active": func(t *Torrent) { t.State = "uploading" },
 		"protected": func(t *Torrent) { t.Tags = "foo, Keep" }, "hash mismatch": func(t *Torrent) { t.SavePath = path.Dir(t.SavePath) },
-		"foreign category": func(t *Torrent) { t.Category = "manual" },
+		"stopped": func(t *Torrent) { t.State = "stoppedUP" }, "swarm wants download": func(t *Torrent) { t.SwarmLeechers = 2 }, "unknown swarm demand": func(t *Torrent) { t.SwarmLeechers = -1 }, "foreign category": func(t *Torrent) { t.Category = "manual" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := original
@@ -103,6 +103,7 @@ func TestReplicaConfigurationPinsDedicatedVolume(t *testing.T) {
 	out, err := exec.Command("stat", "-f", "-c", "%i", d).Output()
 	must(t, err)
 	c.ReplicaVolumeID = strings.TrimSpace(string(out))
+	c.MaxTorrentGiB = 1
 	c.Archive = false
 	c.Media = false
 	must(t, c.Validate())
@@ -143,6 +144,7 @@ func TestReplicaConfirmsDeletionOnceAcrossRestartThenResumesIntake(t *testing.T)
 	c.Pool = false
 	c.MinFreeGiB = 0
 	c.ReplicaVolumeID = "test"
+	c.MaxTorrentGiB = 1
 	s := testStore(t)
 	s.Notify = false
 	seed := testColdReplica(c, strings.Repeat("a", 40))
@@ -170,6 +172,8 @@ func TestReplicaConfirmsDeletionOnceAcrossRestartThenResumesIntake(t *testing.T)
 			json.NewEncoder(w).Encode(map[string]string{"torrent_content_remove_option": "Delete", "save_path": c.QBTRoot})
 		case "/api/v2/torrents/files":
 			json.NewEncoder(w).Encode([]File{{Name: "film.mkv", Size: 4, Progress: 1}})
+		case "/api/v2/torrents/trackers":
+			json.NewEncoder(w).Encode([]map[string]any{{"url": "udp://tracker.invalid/announce", "status": 2, "updating": false, "next_announce": time.Now().Unix() + 1800, "num_seeds": 2, "num_leeches": 0}})
 		case "/api/v2/torrents/info":
 			json.NewEncoder(w).Encode([]Torrent{seed})
 		case "/api/v2/torrents/delete":
@@ -230,6 +234,7 @@ func TestReplicaConfirmsDeletionOnceAcrossRestartThenResumesIntake(t *testing.T)
 func TestReplicaOverlappingWritesDoNotHoldConfirmedRemovalIndefinitely(t *testing.T) {
 	c := testConfig(t)
 	c.ReplicaVolumeID = "test"
+	c.MaxTorrentGiB = 1
 	s := testStore(t)
 	s.Notify = false
 	hash := strings.Repeat("b", 40)
@@ -257,6 +262,7 @@ func TestReplicaRevalidatesTheEntireInventoryBeforeRemoval(t *testing.T) {
 	c.Notify = false
 	c.Pool = false
 	c.ReplicaVolumeID = "test"
+	c.MaxTorrentGiB = 1
 	s := testStore(t)
 	s.Notify = false
 	seed := testColdReplica(c, strings.Repeat("a", 40))
@@ -307,5 +313,111 @@ func TestReplicaRevalidatesTheEntireInventoryBeforeRemoval(t *testing.T) {
 				t.Fatal("persisted unsafe removal", pending)
 			}
 		})
+	}
+}
+
+func TestReplicaRealTrackerFreshnessAndDemandAcrossTrackers(t *testing.T) {
+	now := time.Now().Unix()
+	fresh := func(leeches int, seeds int) map[string]any {
+		return map[string]any{"url": "udp://tracker.example/announce", "status": 2, "updating": false, "next_announce": now + 600, "num_leeches": leeches, "num_seeds": seeds}
+	}
+	for _, tc := range []struct {
+		name      string
+		change    func(map[string]any)
+		other     map[string]any
+		connected int
+		want      bool
+	}{
+		{"healthy", nil, nil, 0, true},
+		{"real connected peer", nil, nil, 1, true},
+		{"only DHT", func(row map[string]any) { row["url"] = "** [DHT] **" }, nil, 0, false},
+		{"only our seed", func(row map[string]any) { row["num_seeds"] = 1 }, nil, 0, false},
+		{"second tracker has demand", nil, fresh(1, 10), 1, false},
+		{"updating", func(row map[string]any) { row["updating"] = true }, nil, 0, false},
+		{"old announcement", func(row map[string]any) { row["next_announce"] = now - 1 }, nil, 0, false},
+		{"missing demand", func(row map[string]any) { delete(row, "num_leeches") }, nil, 1, false},
+		{"tracker offline", func(row map[string]any) { row["status"] = 4 }, nil, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := fresh(0, 2)
+			if tc.change != nil {
+				tc.change(row)
+			}
+			rows := []map[string]any{row}
+			if tc.other != nil {
+				rows = append(rows, tc.other)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(rows) }))
+			defer srv.Close()
+			c := testConfig(t)
+			c.QBTURL = srv.URL
+			ok, e := NewQBT(c, true).replicaSwarmIsIdle(t.Context(), Torrent{Hash: strings.Repeat("b", 40), ConnectedSeeds: tc.connected})
+			must(t, e)
+			if ok != tc.want {
+				t.Fatalf("eligible=%v", ok)
+			}
+		})
+	}
+}
+
+func TestReplicaAdmissionReservesBytesAcrossSixStalledAndAmbiguousAdds(t *testing.T) {
+	c := testConfig(t)
+	c.Pool = false
+	c.Archive = false
+	c.Media = false
+	c.Notify = false
+	c.MinFreeGiB = 0
+	c.MaxTorrentGiB = 1
+	c.ReplicaVolumeID = "test"
+	c.AddBatch = 3
+	s := testStore(t)
+	s.Notify = false
+	entries := map[string]Torrent{}
+	for i := 0; i < 6; i++ {
+		h := fmt.Sprintf("%040x", i+1)
+		entries[h] = Torrent{Hash: h, State: "stalledDL", AmountLeft: 15, Size: 30, Progress: 0.5, Category: c.Category, SavePath: path.Join(c.QBTRoot, h)}
+	}
+	// 120 available - 6*15 outstanding - 10 awaiting an add receipt = 20.
+	// Even with six existing jobs a 12-byte torrent fits; a second does not.
+	unseen := fmt.Sprintf("%040x", 99)
+	d := Download{Key: "submitted", Hash: unseen, SizeBytes: 10, Submitted: time.Now().Unix()}
+	must(t, s.Enqueue(t.Context(), "download", d.Key, "submitted", "torrent:"+unseen, d))
+	for i := 0; i < 2; i++ {
+		h := fmt.Sprintf("%040x", 100+i)
+		key := fmt.Sprint(i)
+		must(t, s.Enqueue(t.Context(), "download", key, "ready", "torrent:"+h, Download{Key: key, Hash: h, URL: "magnet:?xt=urn:btih:" + h, SizeBytes: 12}))
+	}
+	adds := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/sync/maindata":
+			json.NewEncoder(w).Encode(map[string]any{"rid": 1, "full_update": true, "torrents": entries, "categories": map[string]any{"AniBT": map[string]any{}}, "server_state": map[string]any{"free_space_on_disk": 120}})
+		case "/api/v2/torrents/add":
+			adds++
+			fmt.Fprint(w, `{"pending_count":1}`)
+		default:
+			t.Error("unexpected qB call", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	c.QBTURL = srv.URL
+	ctrl := NewController(c, s, NewQBT(c, false))
+	ctrl.measureReplica = func(Config) (float64, error) { return 10, nil }
+	// This artificial free-space probe is smaller than the real FS by design.
+	// Use 100% for the ordinary pressure monitor; replica pressure is injected.
+	c.MaxDiskPercent = 100
+	ctrl.c.MaxDiskPercent = 100
+	must(t, ctrl.Cycle(t.Context()))
+	if adds != 1 || count(t, s, "SELECT count(*) FROM tasks WHERE phase='ready'") != 1 {
+		t.Fatal("healthy candidate or reservation lost", adds)
+	}
+	// Once an add appears in qB, its remaining bytes replace its reservation.
+	entries[unseen] = Torrent{Hash: unseen, State: "downloading", AmountLeft: 7, Size: 10, Progress: .3}
+	ts, err := s.Downloads(t.Context())
+	must(t, err)
+	budget, err := replicaAdmissionBudget(c, Snapshot{Torrents: entries, Server: map[string]float64{"free_space_on_disk": 120}}, ts)
+	must(t, err)
+	if budget != 11 {
+		t.Fatalf("double-counted an observed hash: remaining=%v", budget)
 	}
 }

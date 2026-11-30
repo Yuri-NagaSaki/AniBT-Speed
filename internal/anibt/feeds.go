@@ -314,6 +314,7 @@ func (f *Feeds) prepareOne(ctx context.Context, t Task) error {
 	if f.c.MaxTorrentGiB > 0 && float64(size) > f.c.MaxTorrentGiB*(1<<30) {
 		return f.s.Finish(ctx, t, "release", d.Key, "size policy", "")
 	}
+	d.SizeBytes = size
 	d.SavePath, d.Tags = layout(d, season, f.c)
 	return f.s.Ready(ctx, t, d)
 }
