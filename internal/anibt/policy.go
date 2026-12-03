@@ -53,6 +53,16 @@ func SharedContent(ts map[string]Torrent) map[string]bool {
 	visit(root, nil)
 	return unsafe
 }
+
+// scarcityScore ranks seeding value by unmet swarm demand relative to existing seeds.
+func scarcityScore(t Torrent) float64 {
+	demand := max(t.Leechers, t.SwarmLeechers)
+	if demand <= 0 {
+		return 0
+	}
+	return float64(demand) / float64(max(1, t.SwarmSeeds)+1)
+}
+
 func PlanQueue(ts map[string]Torrent, c Config, ex map[string]Exposure, now int64, rotate bool) []Command {
 	if !c.Pool {
 		return nil
@@ -82,6 +92,9 @@ func PlanQueue(ts map[string]Torrent, c Config, ex map[string]Exposure, now int6
 		}
 	}
 	slices.SortFunc(stopped, func(a, b Torrent) int {
+		if x := cmp.Compare(scarcityScore(b), scarcityScore(a)); x != 0 {
+			return x
+		}
 		if x := cmp.Compare(ex[a.Hash].Last, ex[b.Hash].Last); x != 0 {
 			return x
 		}
@@ -90,18 +103,41 @@ func PlanQueue(ts map[string]Torrent, c Config, ex map[string]Exposure, now int6
 		}
 		return cmp.Compare(a.Hash, b.Hash)
 	})
+	if c.PoolTarget == 0 {
+		var resume, remaining []string
+		for _, t := range stopped {
+			if len(resume) < c.PoolBatch && (hot(t) || t.Demand()) {
+				resume = append(resume, t.Hash)
+			} else {
+				remaining = append(remaining, t.Hash)
+			}
+		}
+		fill := min(max(0, c.PoolBatch-len(resume)), len(remaining))
+		resume = append(resume, remaining[:fill]...)
+		if len(resume) == 0 {
+			return nil
+		}
+		return []Command{{Kind: "start", Hashes: resume, Reason: "full-pool direct seeding"}}
+	}
 	slices.SortFunc(idle, func(a, b Torrent) int {
+		if x := cmp.Compare(scarcityScore(a), scarcityScore(b)); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.LastActivity, b.LastActivity); x != 0 {
+			return x
+		}
 		if x := cmp.Compare(ex[a.Hash].Started, ex[b.Hash].Started); x != 0 {
 			return x
 		}
 		return cmp.Compare(a.Hash, b.Hash)
 	})
-	var resume, remaining, pause []string
+	var resume, pause []string
+	var remaining []Torrent
 	for _, t := range stopped {
 		if len(resume) < c.PoolBatch && (hot(t) || t.Demand()) {
 			resume = append(resume, t.Hash)
 		} else {
-			remaining = append(remaining, t.Hash)
+			remaining = append(remaining, t)
 		}
 	}
 	excess := max(0, len(active)+reserved+len(resume)-c.PoolTarget)
@@ -111,17 +147,23 @@ func PlanQueue(ts map[string]Torrent, c Config, ex map[string]Exposure, now int6
 	}
 	idle = idle[n:]
 	fill := min(max(0, c.PoolTarget-len(active)-reserved-len(resume)+len(pause)), c.PoolBatch-len(resume), len(remaining))
-	resume = append(resume, remaining[:fill]...)
+	for _, t := range remaining[:fill] {
+		resume = append(resume, t.Hash)
+	}
 	remaining = remaining[fill:]
 	if rotate {
 		slots := min(c.RotationBatch, len(remaining), c.PoolBatch-len(pause), c.PoolBatch-len(resume))
 		for _, t := range idle {
-			if slots <= 0 {
+			if slots <= 0 || len(remaining) == 0 {
 				break
 			}
+			cand := remaining[0]
 			if ex[t.Hash].Started > 0 && time.Duration(now-ex[t.Hash].Started)*time.Second >= c.Exposure {
+				if scarcityScore(t) > scarcityScore(cand) && ex[cand.Hash].Last > 0 {
+					continue
+				}
 				pause = append(pause, t.Hash)
-				resume = append(resume, remaining[0])
+				resume = append(resume, cand.Hash)
 				remaining = remaining[1:]
 				slots--
 			}
@@ -129,10 +171,10 @@ func PlanQueue(ts map[string]Torrent, c Config, ex map[string]Exposure, now int6
 	}
 	var out []Command
 	if len(pause) > 0 {
-		out = append(out, Command{Kind: "stop", Hashes: pause, Reason: "idle rotation"})
+		out = append(out, Command{Kind: "stop", Hashes: pause, Reason: "scarcity or idle rotation"})
 	}
 	if len(resume) > 0 {
-		out = append(out, Command{Kind: "start", Hashes: resume, Reason: "demand or fair rotation"})
+		out = append(out, Command{Kind: "start", Hashes: resume, Reason: "demand, scarcity, or fair rotation"})
 	}
 	return out
 }

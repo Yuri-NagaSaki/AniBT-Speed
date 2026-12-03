@@ -91,6 +91,67 @@ func TestQueuePreservesDemandAndExposure(t *testing.T) {
 		t.Fatal("idle rotation missing", plan)
 	}
 }
+func TestQueueFullPoolModeResumesWithoutStopping(t *testing.T) {
+	c := testConfig(t)
+	c.PoolTarget = 0
+	c.PoolBatch = 2
+	if err := c.Validate(); err != nil {
+		t.Fatalf("PoolTarget=0 must validate: %v", err)
+	}
+	now := time.Now().Unix()
+	base := Torrent{Category: c.Category, SavePath: c.QBTRoot, Progress: 1, CompletedAt: now - 86400, Added: 1}
+	active, scarce, cold, hotT := base, base, base, base
+	active.Hash, active.State = "active", "stalledUP"
+	scarce.Hash, scarce.State, scarce.SwarmLeechers, scarce.SwarmSeeds = "scarce", "stoppedUP", 40, 2
+	cold.Hash, cold.State = "cold", "stoppedUP"
+	hotT.Hash, hotT.State, hotT.CompletedAt = "hot", "stoppedUP", now-60
+	ts := map[string]Torrent{"active": active, "scarce": scarce, "cold": cold, "hot": hotT}
+	plan := PlanQueue(ts, c, map[string]Exposure{"active": {Started: now - 99999}}, now, true)
+	if len(plan) != 1 || plan[0].Kind != "start" {
+		t.Fatalf("full-pool mode must only start, got %+v", plan)
+	}
+	if len(plan[0].Hashes) != 2 || plan[0].Hashes[0] != "hot" || plan[0].Hashes[1] != "scarce" {
+		t.Fatalf("expected hot then scarce resumed, got %+v", plan[0].Hashes)
+	}
+}
+func TestQueueScarcityPriority(t *testing.T) {
+	c := testConfig(t)
+	c.PoolTarget = 2
+	c.PoolBatch = 10
+	now := time.Now().Unix()
+	base := Torrent{Category: c.Category, SavePath: c.QBTRoot, Progress: 1, CompletedAt: now - 86400, Added: 1}
+
+	// 1. Resuming from stopped prefers highest scarcity (leechers / (seeds+1)).
+	scarce, saturated, cold := base, base, base
+	scarce.Hash, scarce.State, scarce.SwarmLeechers, scarce.SwarmSeeds = "scarce", "stoppedUP", 50, 2
+	saturated.Hash, saturated.State, saturated.SwarmLeechers, saturated.SwarmSeeds = "saturated", "stoppedUP", 50, 100
+	cold.Hash, cold.State = "cold", "stoppedUP"
+	plan := PlanQueue(map[string]Torrent{"scarce": scarce, "saturated": saturated, "cold": cold}, c, map[string]Exposure{}, now, false)
+	if len(plan) != 1 || plan[0].Kind != "start" || len(plan[0].Hashes) != 2 || plan[0].Hashes[0] != "scarce" || plan[0].Hashes[1] != "saturated" {
+		t.Fatalf("expected scarce then saturated resumed, got %+v", plan)
+	}
+
+	// 2. Evicting excess idle torrents pauses cold/oversaturated before scarce.
+	aScarce, aSaturated, aCold := base, base, base
+	aScarce.Hash, aScarce.State, aScarce.SwarmLeechers, aScarce.SwarmSeeds = "a-scarce", "stalledUP", 40, 2
+	aSaturated.Hash, aSaturated.State, aSaturated.SwarmLeechers, aSaturated.SwarmSeeds = "a-sat", "stalledUP", 40, 100
+	aCold.Hash, aCold.State, aCold.LastActivity = "a-cold", "stalledUP", now-7200
+	plan = PlanQueue(map[string]Torrent{"a-scarce": aScarce, "a-sat": aSaturated, "a-cold": aCold}, c, map[string]Exposure{}, now, false)
+	if len(plan) != 1 || plan[0].Kind != "stop" || len(plan[0].Hashes) != 1 || plan[0].Hashes[0] != "a-cold" {
+		t.Fatalf("expected coldest torrent paused first, got %+v", plan)
+	}
+
+	// 3. Rotation must not evict an active scarce torrent for an already-exposed cold torrent.
+	c.PoolTarget = 1
+	ex := map[string]Exposure{
+		"a-scarce": {Started: now - 10000},
+		"cold":     {Last: now - 5000},
+	}
+	plan = PlanQueue(map[string]Torrent{"a-scarce": aScarce, "cold": cold}, c, ex, now, true)
+	if len(plan) != 0 {
+		t.Fatalf("scarce active torrent must not be rotated out for exposed cold torrent, got %+v", plan)
+	}
+}
 func FuzzSharedContent(f *testing.F) {
 	f.Add("Show-Extra", "Show/a", "Show")
 	f.Fuzz(func(t *testing.T, a, b, c string) {

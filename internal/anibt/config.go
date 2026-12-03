@@ -200,7 +200,7 @@ func (c Config) Validate() error {
 	if c.Commands < 1 || c.Commands > 100 || c.PrepareBatch < 1 || c.PrepareBatch > 50 || c.AddBatch < 1 || c.AddBatch > 50 || c.ConfirmTimeout < time.Second || c.StallTimeout < time.Minute || c.MaxAttempts < 1 || c.MaxAttempts > 100 {
 		return fmt.Errorf("invalid task bounds")
 	}
-	if c.PoolTarget < 1 || c.PoolBatch < 0 || c.PoolBatch > 1000 || c.RotationBatch < 0 || c.RotationBatch > 1000 || c.RotationInterval < time.Second || c.Exposure < 0 || c.Hot < 0 {
+	if c.PoolTarget < 0 || c.PoolBatch < 0 || c.PoolBatch > 1000 || c.RotationBatch < 0 || c.RotationBatch > 1000 || c.RotationInterval < time.Second || c.Exposure < 0 || c.Hot < 0 {
 		return fmt.Errorf("invalid pool settings")
 	}
 	if c.ArchiveInterval < time.Second || c.ArchiveBatch < 0 || c.ArchiveBatch > 100 || c.ArchiveAfterDays < 0 || c.HistoryDays < 2 || c.MinFreeGiB < 0 || c.MaxDiskPercent <= 0 || c.MaxDiskPercent > 100 {
